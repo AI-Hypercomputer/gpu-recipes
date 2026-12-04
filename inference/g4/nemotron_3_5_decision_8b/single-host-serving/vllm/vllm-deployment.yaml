@@ -58,11 +58,10 @@ spec:
         image: "<VLLM_IMAGE>"
         env:
         # Required on GKE 580.x host drivers when a CUDA 13.2+ vLLM container
-        # ships FlashAttention-2 PTX without native sm_120 cubins. Omit once
-        # the node driver is R595+ or FA2 includes sm_120 cubins, or replace
-        # with `--attention-backend TRITON_ATTN` in args below.
-        - name: LD_LIBRARY_PATH
-          value: "/usr/local/cuda/compat:/usr/local/nvidia/lib64:/usr/local/cuda/lib64"
+        # ships FlashAttention-2 PTX without native sm_120 cubins (vLLM PR #33992).
+        # Remove once the host driver is R595+ (vLLM prepends /usr/local/cuda/compat
+        # without checking host driver version) or FA2 includes sm_120 cubins, or
+        # omit this variable and pass `--attention-backend TRITON_ATTN` as fallback.
         - name: VLLM_ENABLE_CUDA_COMPATIBILITY
           value: "1"
         - name: HF_HOME
@@ -79,8 +78,11 @@ spec:
         args:
         - "--served-model-name"
         - "nemotron-decide"
-        - "--hf-overrides"
-        - "{\"ar_mode\": true, \"is_causal\": false}"
+        # Unpacked layout (default, highest accuracy): reads each question with
+        # the state independently. Use `state_sees_no_questions` for the packed
+        # layout, which reads the state once across all questions in a request.
+        - "--hf-overrides.decision_attention_layout"
+        - "state_sees_own_question"
         - "--dtype"
         - "bfloat16"
         - "--quantization"

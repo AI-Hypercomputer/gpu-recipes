@@ -2,10 +2,10 @@
 
 This recipe serves NVIDIA Nemotron 3.5 Decision 8B (`NemotronForDecision`, 8.49B dense bidirectional Transformer) on GKE G4 (`nvidia-rtx-pro-6000`, 96 GB GDDR7, SM 120) with vLLM.
 
-Nemotron 3.5 Decision scores typed questions (`choice`, `noul`, `score`) over a state, with one bidirectional forward pass per question, through `/v1/systemone` and `/v1/decisions`. Because the model allocates no KV cache (`is_causal: false`, `use_cache: false`) and fits on a single 96 GB RTX PRO 6000 in FP8, deploy stateless 1-GPU replicas behind a Kubernetes Service or raw-JSON pass-through Gateway instead of KV-aware routing.
+Nemotron 3.5 Decision scores typed questions (`choice`, `noul`, `score`) over a state, through `/v1/systemone` and `/v1/decisions`. Because the model allocates no KV cache (`is_causal: false`, `use_cache: false`) and fits on a single 96 GB RTX PRO 6000 in FP8, deploy stateless 1-GPU replicas behind a Kubernetes Service or raw-JSON pass-through Gateway instead of KV-aware routing.
 
 > [!NOTE]
-> On GKE nodes running NVIDIA driver `580.x` (CUDA 13.0) with a CUDA 13.2+ vLLM container whose FlashAttention-2 binary lacks native `sm_120` cubins, prepend `/usr/local/cuda/compat` to `LD_LIBRARY_PATH` (default in `vllm-deployment.yaml`) or pass `--attention-backend TRITON_ATTN`.
+> On GKE nodes running NVIDIA driver `580.x` (CUDA 13.0) with a CUDA 13.2+ vLLM container whose FlashAttention-2 binary lacks native `sm_120` cubins, set `VLLM_ENABLE_CUDA_COMPATIBILITY=1` (default in `vllm-deployment.yaml`; no `LD_LIBRARY_PATH` override is needed with `vllm serve`). Remove `VLLM_ENABLE_CUDA_COMPATIBILITY=1` once the host driver moves to `R595+`, or omit it and pass `--attention-backend TRITON_ATTN` as a fallback.
 
 > [!IMPORTANT]
 > Configure any HTTP proxy or gateway in front of `/v1/systemone` for raw JSON pass-through. Sorting keys alphabetically inside `choice.criteria` can alter model outputs.
@@ -21,6 +21,8 @@ Nemotron 3.5 Decision scores typed questions (`choice`, `noul`, `score`) over a 
   * [3.3. Create Hugging Face Secret (Optional)](#setup-hf-secret)
 * [4. Deploy on GKE](#deploy)
 * [5. Validate and Benchmark `/v1/systemone`](#benchmark)
+  * [5.1. Quick Sweep and Boundary Checks (`bench_systemone.py`)](#bench-systemone)
+  * [5.2. Benchmarking with NVIDIA AIPerf (Optional)](#bench-aiperf)
 * [6. Cleanup](#cleanup)
 
 <a name="environment"></a>
@@ -43,12 +45,12 @@ Nemotron 3.5 Decision scores typed questions (`choice`, `noul`, `score`) over a 
 | [`vllm-deployment.yaml`](vllm-deployment.yaml) | Single-GPU GKE Deployment and ClusterIP Service serving `/v1/systemone` and `/v1/decisions` on port `8000`. |
 | [`bench_systemone.py`](bench_systemone.py) | Stdlib-only closed-loop `/v1/systemone` concurrency sweep and boundary probe script. |
 
-Key serving flags in `vllm-deployment.yaml`:
+Key serving flags and options in `vllm-deployment.yaml`:
 
-* `--hf-overrides '{"ar_mode": true, "is_causal": false}'` enables bidirectional decision mode.
-* `--quantization fp8_per_tensor` with `--dtype bfloat16` enables per-tensor FP8 execution on SM 120, reducing weight memory relative to BF16.
+* `--hf-overrides.decision_attention_layout state_sees_own_question` (default, unpacked) reads the state independently with each question for the highest accuracy, especially on long inputs and policy checks. To trade a small amount of accuracy for lower latency on long multi-question requests, switch to `--hf-overrides.decision_attention_layout state_sees_no_questions` (packed), which reads the state once across all questions in a request.
+* `--quantization fp8_per_tensor` with `--dtype bfloat16` quantizes the BF16 checkpoint to per-tensor FP8 at load on SM 120, reducing weight memory relative to BF16. Remove `--quantization fp8_per_tensor` to serve reference BF16 precision from the same checkpoint.
 * `--max-model-len 131072 --max-num-batched-tokens 131072` prevents HTTP 400 errors on prompts longer than 8,192 tokens because bidirectional attention disables chunked prefill.
-* `LD_LIBRARY_PATH=/usr/local/cuda/compat:/usr/local/nvidia/lib64:/usr/local/cuda/lib64` with `VLLM_ENABLE_CUDA_COMPATIBILITY=1` enables CUDA 13.2 forward compatibility on GKE `580.x` drivers for default `FLASH_ATTN`. To run without modifying `LD_LIBRARY_PATH`, remove those two env vars and add `--attention-backend TRITON_ATTN`.
+* `VLLM_ENABLE_CUDA_COMPATIBILITY=1` activates the container's CUDA 13.2 forward-compatibility library on GKE `580.x` drivers for default `FLASH_ATTN` without modifying `LD_LIBRARY_PATH`. Remove `VLLM_ENABLE_CUDA_COMPATIBILITY=1` once GKE node drivers reach `R595+` (or once FlashAttention-2 ships native `sm_120` cubins). To run without CUDA compatibility on `580.x`, remove `VLLM_ENABLE_CUDA_COMPATIBILITY` and add `--attention-backend TRITON_ATTN` as a fallback.
 * Horizontal scaling uses `spec.replicas` (up to 8 replicas per `g4-standard-384` node) with zero inter-GPU communication.
 * Cap per-replica concurrency at your gateway or autoscaler rather than relying on `--max-num-seqs 1024` to avoid unbounded queueing latency.
 * `/v1/systemone` enforces a 256-option cap per `choice` question, and `/v1/decisions` enforces a 26-option cap.
@@ -153,7 +155,7 @@ kubectl scale deployment/nemotron-3-5-decision-vllm --replicas=8
 
 [Back to Top](#table-of-contents)
 
-Run [`bench_systemone.py`](bench_systemone.py) from an in-cluster CPU client pod on a non-GPU system node to eliminate wide-area network RTT (if your cluster has GPU nodes only, add a `nvidia.com/gpu:NoSchedule` toleration or run via `kubectl port-forward`):
+Run the benchmark client from an in-cluster CPU pod on a non-GPU system node to eliminate wide-area network RTT (if your cluster has GPU nodes only, add a `nvidia.com/gpu:NoSchedule` toleration or run via `kubectl port-forward`):
 
 ```bash
 kubectl run nemotron-bench-client \
@@ -162,7 +164,14 @@ kubectl run nemotron-bench-client \
   --overrides='{"spec":{"containers":[{"name":"nemotron-bench-client","image":"python:3.11-slim","command":["sleep","infinity"],"resources":{"requests":{"cpu":"4","memory":"4Gi"}}}]}}'
 kubectl wait --for=condition=Ready pod/nemotron-bench-client --timeout=120s
 kubectl cp "${RECIPE_ROOT}/bench_systemone.py" nemotron-bench-client:/tmp/bench_systemone.py
+```
 
+<a name="bench-systemone"></a>
+### 5.1. Quick Sweep and Boundary Checks (`bench_systemone.py`)
+
+[`bench_systemone.py`](bench_systemone.py) uses Python stdlib only and checks `/v1/systemone` sweeps plus `/v1/decisions`, long-context, and 256/257 option-ceiling probes:
+
+```bash
 # Short-prompt Q=3 sweep plus /v1/decisions, 2K-32K context, and 256/257 option probes
 # (any --state-tokens <= 250 sends the base ticket, ~510 input tokens across 3 questions):
 kubectl exec nemotron-bench-client -- python3 /tmp/bench_systemone.py \
@@ -184,6 +193,38 @@ kubectl exec nemotron-bench-client -- python3 /tmp/bench_systemone.py \
   --concurrencies 1,4 \
   --min-requests 16 \
   --warmup 5
+```
+
+<a name="bench-aiperf"></a>
+### 5.2. Benchmarking with NVIDIA AIPerf (Optional)
+
+You can also benchmark `/v1/systemone` with [AIPerf](https://github.com/ai-dynamo/aiperf) (`>= 0.13.0`) using its `raw` endpoint and `inputs-json` payload loader. Export a payload file with `bench_systemone.py --export-aiperf-inputs` (or supply your own `{"data": [{"session_id": ..., "payloads": [...]}]}` JSON) and point `--tokenizer` at `<MODEL_URI>` or a local tokenizer directory:
+
+```bash
+kubectl exec nemotron-bench-client -- pip install -q "aiperf>=0.13.0"
+
+# Generate 64 multi-question payloads (4,096-token state, 8 questions per request):
+kubectl exec nemotron-bench-client -- python3 /tmp/bench_systemone.py \
+  --model nemotron-decide \
+  --questions-per-req 8 \
+  --state-tokens 4096 \
+  --min-requests 64 \
+  --export-aiperf-inputs /tmp/aiperf_inputs.json
+
+kubectl exec nemotron-bench-client -- aiperf profile \
+  --url http://nemotron-3-5-decision-vllm:8000 \
+  --endpoint-type raw \
+  --endpoint /v1/systemone \
+  --custom-dataset-type inputs-json \
+  --input-file /tmp/aiperf_inputs.json \
+  --extra-inputs response_field:id \
+  --model nemotron-decide \
+  --tokenizer "<MODEL_URI>" \
+  --use-server-token-count \
+  --concurrency 8 \
+  --warmup-request-count 8 \
+  --request-count 64 \
+  --artifact-dir /tmp/aiperf_out
 ```
 
 <a name="cleanup"></a>

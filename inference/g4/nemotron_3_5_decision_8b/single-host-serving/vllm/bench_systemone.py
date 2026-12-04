@@ -399,6 +399,34 @@ def _boundary_failures(bounds: dict) -> list[str]:
   return failures
 
 
+def export_aiperf_inputs(
+    output_path: str,
+    model: str,
+    num_requests: int,
+    questions_per_req: int,
+    state_tokens: int,
+) -> None:
+  """Writes /v1/systemone payloads in AIPerf inputs-json format."""
+  questions = _make_questions(questions_per_req)
+  data = {
+      "data": [
+          {
+              "session_id": f"req_{i}",
+              "payloads": [
+                  {
+                      "model": model,
+                      "state": _make_state(state_tokens, i),
+                      "questions": questions,
+                  }
+              ],
+          }
+          for i in range(num_requests)
+      ]
+  }
+  with open(output_path, "w", encoding="utf-8") as f:
+    json.dump(data, f, separators=(",", ":"))
+
+
 def main() -> None:
   ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
   ap.add_argument(
@@ -436,7 +464,36 @@ def main() -> None:
       help="Also probe /v1/decisions, long contexts, and 256/257 options.",
   )
   ap.add_argument("--output", default="", help="Write the full report as JSON.")
+  ap.add_argument(
+      "--export-aiperf-inputs",
+      default="",
+      help=(
+          "Write --min-requests /v1/systemone payloads in AIPerf inputs-json"
+          " format to this path and exit without sending requests."
+      ),
+  )
   args = ap.parse_args()
+
+  if args.export_aiperf_inputs:
+    if args.min_requests < 1:
+      ap.error("--min-requests must be 1 or greater")
+    export_aiperf_inputs(
+        output_path=args.export_aiperf_inputs,
+        model=args.model,
+        num_requests=args.min_requests,
+        questions_per_req=args.questions_per_req,
+        state_tokens=args.state_tokens,
+    )
+    print(
+        json.dumps({
+            "exported_aiperf_inputs": args.export_aiperf_inputs,
+            "sessions": args.min_requests,
+            "questions_per_req": args.questions_per_req,
+            "state_tokens_target": args.state_tokens,
+        }),
+        flush=True,
+    )
+    return
 
   # A bare host:port parses with the host as the URL scheme, so add http://.
   base_url = args.base_url if "://" in args.base_url else f"http://{args.base_url}"
