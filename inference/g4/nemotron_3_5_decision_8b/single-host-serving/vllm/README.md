@@ -2,7 +2,7 @@
 
 This recipe serves NVIDIA Nemotron 3.5 Decision 8B (`NemotronForDecision`, 8.49B dense bidirectional Transformer) on GKE G4 (`nvidia-rtx-pro-6000`, 96 GB GDDR7, SM 120) with vLLM.
 
-Nemotron 3.5 Decision scores typed questions (`choice`, `noul`, `score`) over a state, through `/v1/systemone` and `/v1/decisions`. Because the model allocates no KV cache (`is_causal: false`, `use_cache: false`) and fits on a single 96 GB RTX PRO 6000 in FP8, deploy stateless 1-GPU replicas behind a Kubernetes Service or raw-JSON pass-through Gateway instead of KV-aware routing.
+Nemotron 3.5 Decision scores typed questions (`choice`, `noul`, `score`) over a state, through `/v1/systemone` and `/v1/decisions`. Because the model allocates no KV cache (`is_causal: false`, `use_cache: false`) and fits on a single 96 GB RTX PRO 6000 in BF16 or FP8, deploy stateless 1-GPU replicas behind a Kubernetes Service or raw-JSON pass-through Gateway instead of KV-aware routing.
 
 > [!NOTE]
 > On GKE nodes running NVIDIA driver `580.x` (CUDA 13.0) with a CUDA 13.2+ vLLM container whose FlashAttention-2 binary lacks native `sm_120` cubins, set `VLLM_ENABLE_CUDA_COMPATIBILITY=1` (default in `vllm-deployment.yaml`; no `LD_LIBRARY_PATH` override is needed with `vllm serve`). Remove `VLLM_ENABLE_CUDA_COMPATIBILITY=1` once the host driver moves to `R595+`, or omit it and pass `--attention-backend TRITON_ATTN` as a fallback.
@@ -30,7 +30,7 @@ Nemotron 3.5 Decision scores typed questions (`choice`, `noul`, `score`) over a 
 
 [Back to Top](#table-of-contents)
 
-* GKE with Container-Optimized OS and NVIDIA GPU driver `580.173.02`.
+* GKE with Container-Optimized OS and NVIDIA GPU driver `580.x` (CUDA 13.0; tested on `580.105.08` and `580.173.02`).
 * G4 node pool (`g4-standard-48` with 1x NVIDIA RTX PRO 6000 Blackwell Server Edition, or `g4-standard-384` with 8x RTX PRO 6000 for multi-replica horizontal scaling).
 * Node boot disk: provision at least `--disk-size=200` for single-replica nodes (image layers plus one `~16 GiB` checkpoint and compile cache). When scaling to 8 pod-scoped `emptyDir` replicas on a single `g4-standard-384` node (`~127 GiB` cached weights plus unpacked image), provision at least `--disk-size=300`, attach Local SSDs with `--ephemeral-storage-local-ssd=count=32` (`count=4` on `g4-standard-48`; omitting `count` attaches zero Local SSDs on G4), or switch `model-cache` in `vllm-deployment.yaml` to a node-shared `hostPath`.
 * vLLM container with `NemotronForDecision` support (`vllm >= 0.34`, CUDA 13.2). Replace `<VLLM_IMAGE>` and `<MODEL_URI>` in [`vllm-deployment.yaml`](vllm-deployment.yaml) with the published GA container digest and model reference.
@@ -107,7 +107,7 @@ kubectl apply -f vllm-deployment.yaml
 kubectl rollout status deployment/nemotron-3-5-decision-vllm --timeout=900s
 ```
 
-2. Send a warmup and smoke request via port-forward (the first request after `/health` triggers Triton JIT compilation and runs slower than subsequent warm requests):
+2. Send a warmup and smoke request via port-forward (the first request after `/health` triggers one-time kernel warmup and runs slower than subsequent warm requests):
 
 ```bash
 kubectl port-forward svc/nemotron-3-5-decision-vllm 8000:8000 &
@@ -159,9 +159,9 @@ Run the benchmark client from an in-cluster CPU pod on a non-GPU system node to 
 
 ```bash
 kubectl run nemotron-bench-client \
-  --image=python:3.11-slim \
+  --image=python:3.11 \
   --restart=Never \
-  --overrides='{"spec":{"containers":[{"name":"nemotron-bench-client","image":"python:3.11-slim","command":["sleep","infinity"],"resources":{"requests":{"cpu":"4","memory":"4Gi"}}}]}}'
+  --overrides='{"spec":{"containers":[{"name":"nemotron-bench-client","image":"python:3.11","command":["sleep","infinity"],"env":[{"name":"HF_TOKEN","valueFrom":{"secretKeyRef":{"name":"hf-secret","key":"hf_api_token","optional":true}}}],"resources":{"requests":{"cpu":"4","memory":"4Gi"}}}]}}'
 kubectl wait --for=condition=Ready pod/nemotron-bench-client --timeout=120s
 kubectl cp "${RECIPE_ROOT}/bench_systemone.py" nemotron-bench-client:/tmp/bench_systemone.py
 ```
@@ -198,7 +198,7 @@ kubectl exec nemotron-bench-client -- python3 /tmp/bench_systemone.py \
 <a name="bench-aiperf"></a>
 ### 5.2. Benchmarking with NVIDIA AIPerf (Optional)
 
-You can also benchmark `/v1/systemone` with [AIPerf](https://github.com/ai-dynamo/aiperf) (`>= 0.13.0`) using its `raw` endpoint and `inputs-json` payload loader. Export a payload file with `bench_systemone.py --export-aiperf-inputs` (or supply your own `{"data": [{"session_id": ..., "payloads": [...]}]}` JSON) and point `--tokenizer` at `<MODEL_URI>` or a local tokenizer directory:
+You can also benchmark `/v1/systemone` with [AIPerf](https://github.com/ai-dynamo/aiperf) (`>= 0.13.0`) using its `raw` endpoint and `inputs-json` payload loader. Export a payload file with `bench_systemone.py --export-aiperf-inputs` (or supply your own `{"data": [{"session_id": ..., "payloads": [...]}]}` JSON). Pass `--extra-inputs response_field:id` so AIPerf's `raw` endpoint extracts non-OpenAI `/v1/systemone` JSON responses, and point `--tokenizer` at `<MODEL_URI>` (using `hf-secret` if gated) or a local tokenizer directory. With `--endpoint-type raw`, AIPerf records request throughput, latency percentiles, and error rate, while OpenAI chat token-throughput fields remain unset for `/v1/systemone`:
 
 ```bash
 kubectl exec nemotron-bench-client -- pip install -q "aiperf>=0.13.0"

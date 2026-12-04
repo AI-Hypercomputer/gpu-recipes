@@ -15,10 +15,12 @@
 """Standalone /v1/systemone and /v1/decisions benchmark and boundary probe.
 
 Runs warmed, closed-loop concurrency sweeps against a deployed Nemotron 3.5
-Decision vLLM endpoint. Each tier reports requests/s, questions/s, amortized
-ms/q, client p50/p95/p99 latency, and error and retry counts. The process exits
-with status 1 when a tier records an error or a boundary probe fails. Uses
-Python stdlib only so it runs in any container without external packages.
+Decision vLLM endpoint, and can also export /v1/systemone payloads in NVIDIA
+AIPerf inputs-json format (--export-aiperf-inputs). Each tier reports
+requests/s, questions/s, amortized ms/q, client p50/p95/p99 latency, and error
+and retry counts. The process exits with status 1 when a tier records an error
+or a boundary probe fails. Uses Python stdlib only so it runs in any container
+without external packages.
 """
 
 from __future__ import annotations
@@ -474,9 +476,21 @@ def main() -> None:
   )
   args = ap.parse_args()
 
+  if args.questions_per_req < 1:
+    ap.error("--questions-per-req must be 1 or greater")
+  if args.timeout <= 0:
+    ap.error("--timeout must be greater than 0")
+  if args.warmup < 0:
+    ap.error("--warmup must be 0 or greater")
+
   if args.export_aiperf_inputs:
     if args.min_requests < 1:
       ap.error("--min-requests must be 1 or greater")
+    if args.output or args.boundaries:
+      ap.error(
+          "--export-aiperf-inputs cannot be combined with --output or"
+          " --boundaries"
+      )
     export_aiperf_inputs(
         output_path=args.export_aiperf_inputs,
         model=args.model,
