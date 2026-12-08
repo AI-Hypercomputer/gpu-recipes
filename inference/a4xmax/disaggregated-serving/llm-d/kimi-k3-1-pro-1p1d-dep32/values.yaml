@@ -1,0 +1,267 @@
+# Kimi-K3.1-Pro (moonshotai/Kimi-K3.1-Pro, ~2.8T total / ~104B active MoE) with vLLM
+# on GKE A4X-MAX (NVIDIA GB300 NVL72): llm-d prefill/decode (P/D)
+# disaggregation, 1 prefill DEP32 replica (8 nodes / 32 GPUs, TP1/DP32/EP32) +
+# 1 decode DEP32 replica (8 nodes / 32 GPUs, TP1/DP32/EP32) = 16 nodes
+# (64x GB300 GPUs total) using data-parallel hybrid load balancing.
+#
+# - KV cache & transfer: MultiConnector combining NixlConnector (GPUDirect RDMA
+#   RoCE P/D KV transfer) and MooncakeStoreConnector (distributed host DRAM
+#   Tier-2 KV store over RDMA across all 16 GPU nodes).
+# - Speculative decoding: DSpark K=5 block rejection sampling
+#   (Inferact/Kimi-K3.1-Pro-DSpark).
+# - Router: standalone llm-d v1.0.0 Endpoint Picker (EPP) + Envoy proxy
+#   discovering all 16 engine pods (8 prefill + 8 decode) on port 8000 with
+#   load-aware + session-affinity prefill scoring and load/KV-aware decode
+#   scoring.
+# - Client: InferenceX AgentX 1M-context agentic-coding benchmark at
+#   concurrency 960 for 3600 s.
+
+# Hugging Face token with read access to moonshotai/Kimi-K3.1-Pro,
+# Inferact/Kimi-K3.1-Pro-DSpark, and semianalysisai/cc-traces-weka-062126.
+# Pass it at install time: helm install <name> . --set hf_token=$HF_TOKEN
+hf_token: ""
+
+# Optional: name of an A4X-MAX GCE reservation. Leave empty to not pin one.
+reservation: ""
+
+# Optional: additional nodeSelector labels for GPU pods (for example,
+# cloud.google.com/gke-nodepool: np-1).
+node_selector: {}
+
+# Optional: Kubernetes ServiceAccount for pods. Leave empty to use the
+# namespace default ServiceAccount (and create a dedicated RBAC ServiceAccount
+# for the EPP router).
+service_account: ""
+
+# Optional: Kueue settings. Leave empty if your cluster does not use Kueue.
+kueue:
+  queue_name: ""
+  priority_class: ""
+
+# Hugging Face model ID and served model name.
+model: "moonshotai/Kimi-K3.1-Pro"
+
+# Optional local path if weights are pre-staged on the node data volume
+# (for example, "/data/models/Kimi-K3.1-Pro"). When empty, engines load
+# `model` via Hugging Face Hub into /data/hf_hub/hub.
+model_path: ""
+
+# Data volume configuration for model weights and Torch compile caches (/data).
+# By default, uses node-local ephemeral SSD emptyDir. Set `host_path` (e.g.,
+# "/mnt/stateful_partition/kube-ephemeral-ssd/llmd-k3-cache") to reuse cached
+# weights across restarts on node local SSDs.
+data_volume:
+  host_path: ""
+  size_limit: "1500Gi"
+  hf_hub_offline: false
+
+# Multi-Node NVLink (MNNVL) ComputeDomain across the 16 GB300 nodes
+# (1 prefill x 8 nodes + 1 decode x 8 nodes = 16 nodes).
+compute_domain:
+  enabled: true
+  num_nodes: 16
+
+# GKE Dynamic Resource Allocation (DRA) RoCE RDMA NIC claims (4 NIC groups per
+# GB300 node: gpu0..gpu3).
+rdma:
+  enabled: true
+  device_class_name: "mrdma.google.com"
+
+# Mooncake distributed DRAM KV store over RoCE RDMA. Each of the 64 vLLM engine
+# ranks exports a 160 GB host DRAM segment (10.24 TB total across 16 nodes) to
+# the Mooncake master coordinator.
+mooncake:
+  enabled: true
+  protocol: "rdma"
+  global_segment_size: "160GB"
+  local_buffer_size: "4GB"
+  eviction_high_watermark_ratio: "0.98"
+  eviction_ratio: "0.05"
+  # Optional: node selector for the Mooncake master pod (it needs no GPU).
+  master_node_selector: {}
+  # Set > 0 only if your node pool has extra idle nodes beyond the 16 engine
+  # nodes to run dedicated 500 GB Mooncake donor pods.
+  donor_replicas: 0
+
+# Settings shared by the prefill and decode engines.
+engine:
+  image: "docker.io/vllm/vllm-openai:kimi-k31-mc-f4c9618@sha256:01257a77db1a749f97a542431d40c89cbec750c2f1585282e5975b4872ea7b19"
+  accelerator: "nvidia-gb300"
+  gpus_per_node: 4
+  cpu_request: "64"
+  cpu_limit: "120"
+  memory_request: "650Gi"
+  memory_limit: "800Gi"
+  dshm_size_limit: "250Gi"
+  # Environment shared by both prefill and decode engines.
+  env:
+    MODEL_IMPL_TYPE: "vllm"
+    VLLM_USE_V1: "1"
+    VLLM_LOGGING_LEVEL: "INFO"
+    VLLM_ENGINE_READY_TIMEOUT_S: "3600"
+    VLLM_HTTP_TIMEOUT_KEEP_ALIVE: "7200"
+    VLLM_EXECUTE_MODEL_TIMEOUT_SECONDS: "1800"
+    VLLM_RPC_TIMEOUT: "600000"
+    VLLM_SERVER_DEV_MODE: "1"
+    VLLM_USE_V2_MODEL_RUNNER: "1"
+    VLLM_USE_RUST_FRONTEND: "1"
+    VLLM_WORKER_MULTIPROC_METHOD: "spawn"
+    CUDA_VISIBLE_DEVICES: "0,1,2,3"
+    VLLM_USE_DIRECT_DCP_A2A: "1"
+    VLLM_USE_DIRECT_DCP_Q_GATHER: "1"
+    VLLM_USE_DIRECT_DCP_KV_GATHER: "1"
+    VLLM_ALLREDUCE_USE_FLASHINFER: "1"
+    VLLM_KIMI_K3_SHARD_SP_SHARED_EXPERT: "0"
+    VLLM_SSM_CONV_STATE_LAYOUT: "DS"
+    TOKENSPEED_MLA_FP16_PARTIALS: "0"
+    TILELANG_CLEANUP_TEMP_FILES: "1"
+    VLLM_USE_NCCL_SYMM_MEM: "0"
+    VLLM_NIXL_SIDE_CHANNEL_PORT: "5600"
+    GLOO_SOCKET_IFNAME: "eth0"
+    NCCL_SOCKET_IFNAME: "eth0"
+    PYTHONHASHSEED: "42"
+    MOONCAKE_CONFIG_PATH: "/etc/mooncake/mooncake_config.json"
+    VLLM_MOONCAKE_LOAD_RECV_THREADS: "4"
+    VLLM_MOONCAKE_STORE_SELECTIVE_LEASE: "1"
+    VLLM_MOONCAKE_STORE_KEEP_LOADED_TAIL: "1"
+    VLLM_MOONCAKE_STORE_DROP_CONSUMED_TAILS: "1"
+    VLLM_DFLASH_SWA_TAIL_STORE: "1"
+    VLLM_DFLASH_SWA_TAIL_HITS: "1"
+    VLLM_SWA_FINE_GRAINED_HITS: "1"
+    MC_SLICE_SIZE: "1048576"
+    MC_MAX_MR_SIZE: "4294967296"
+    MC_ENABLE_DEST_DEVICE_AFFINITY: "1"
+    NCCL_CUMEM_ENABLE: "1"
+    NCCL_MNNVL_ENABLE: "1"
+    NCCL_NVLS_ENABLE: "1"
+    NCCL_P2P_LEVEL: "NVL"
+    NCCL_NET_PLUGIN: "none"
+    NCCL_TUNER_PLUGIN: "none"
+    WITH_NVIDIA_PEERMEM: "0"
+    UCX_MEMTYPE_REG_WHOLE: "n"
+    UCX_TCP_AF_PRIO: "inet"
+    UCX_NET_DEVICES: "all"
+    UCX_TLS: "rc,sm,self,cuda_copy"
+    UCX_IB_ROCE_REACHABILITY_MODE: "all"
+    UCX_IB_GID_INDEX: "3"
+    UCX_IB_PCI_RELAXED_ORDERING: "y"
+    UCX_CUDA_COPY_DMABUF: "y"
+    UCX_CUDA_IPC_ENABLE_MNNVL: "n"
+    UCX_MAX_RNDV_LANES: "8"
+    UCX_MAX_EAGER_LANES: "8"
+    UCX_WARN_UNUSED_ENV_VARS: "n"
+    # Keep per-rank JIT and runtime caches on container-local /tmp to avoid
+    # cross-pod file races when /data is shared.
+    VLLM_CACHE_ROOT: "/tmp/vllm"
+    DG_JIT_CACHE_DIR: "/tmp/deepgemm"
+    FLASHINFER_WORKSPACE_BASE: "/tmp/flashinfer"
+    TRITON_CACHE_DIR: "/tmp/triton"
+    CUDA_CACHE_PATH: "/tmp/cuda"
+    HF_HOME: "/data/hf_hub"
+    HF_HUB_CACHE: "/data/hf_hub/hub"
+    TMPDIR: "/tmp"
+    VLLM_TORCH_COMPILE_CACHE_DIR: "/data/torch_compile_cache_f4c9618"
+  # `vllm serve` arguments shared by both prefill and decode engines.
+  args:
+    - "--prefix-match-unit=512"
+    - "--block-size=16384"
+    - "--kv-cache-dtype=fp8"
+    - "--attention-config={\"indexer_kv_dtype\":\"mxfp4\",\"indexer_logits_dtype\":\"bfloat16\"}"
+    - "--mamba-ssm-cache-dtype=float32"
+    - "--mamba-cache-dtype=float32"
+    - "--gpu-memory-utilization=0.95"
+    - "--tensor-parallel-size=1"
+    - "--data-parallel-size=32"
+    - "--data-parallel-size-local=4"
+    - "--data-parallel-hybrid-lb"
+    - "--distributed-executor-backend=mp"
+    - "--enable-expert-parallel"
+    - "--moe-backend=deep_gemm_mega_moe"
+    - "--enable-eplb"
+    - "--eplb-config={\"num_redundant_experts\":0,\"window_size\":1000,\"step_interval\":3000,\"communicator\":\"symm_mem\",\"log_balancedness\":true,\"log_balancedness_interval\":500}"
+    - "--no-enable-flashinfer-autotune"
+    - "--enable-cumem-allocator"
+    - "--trust-remote-code"
+    - "--max-num-seqs=32"
+    - "--stream-interval=10"
+    - "--language-model-only"
+    - "--enable-prefix-caching"
+    - "--load-format=fastsafetensors"
+    - "--speculative-config={\"model\":\"Inferact/Kimi-K3.1-Pro-DSpark\",\"revision\":\"e4e6e6261e9f8b6d5f249f9627eb6b109d762d5f\",\"method\":\"dspark\",\"num_speculative_tokens\":5,\"draft_sample_method\":\"probabilistic\",\"rejection_sample_method\":\"block\"}"
+    - "--kv-transfer-config={\"kv_connector\":\"MultiConnector\",\"kv_role\":\"kv_both\",\"kv_load_failure_policy\":\"recompute\",\"kv_connector_extra_config\":{\"connectors\":[{\"kv_connector\":\"NixlConnector\",\"kv_role\":\"kv_both\",\"kv_load_failure_policy\":\"fail\",\"kv_buffer_device\":\"cuda\",\"kv_connector_extra_config\":{\"enforce_handshake_compat\":false,\"enable_cross_layers_blocks\":false}},{\"kv_connector\":\"MooncakeStoreConnector\",\"kv_role\":\"kv_both\",\"kv_load_failure_policy\":\"recompute\",\"kv_connector_extra_config\":{\"load_async\":true,\"lookup_async\":true,\"lookup_prefetch_limit\":16,\"lookup_prefetch_ttl_s\":30,\"enable_cross_layers_blocks\":false,\"enable_offload\":false,\"store_tp_size\":1,\"store_chunk_size\":4096}}]}}"
+
+# 1x Prefill replica: an 8-node (32-GPU) LeaderWorkerSet running TP=1, DP=32
+# (data_parallel_size_local=4, hybrid LB), EP=32 with deep_gemm_mega_moe, EPLB,
+# adaptive long-prefill chunking, and prefix caching on port 8000 on every node.
+prefill:
+  replicas: 1
+  num_nodes: 8
+  env:
+    ROLE: "prefill"
+    VLLM_ENABLE_GEMM_RS: "1"
+    VLLM_SPARSE_INDEXER_MAX_LOGITS_MB: "2048"
+  args:
+    - "--kernel-config={\"sparse_indexer_topk_backend\":\"deep_select\"}"
+    - "--max-async-kv-loads-per-step=4"
+    - "--kv-cache-memory-bytes=85899345920"
+    - "--data-parallel-rpc-port=13355"
+    - "--max-num-batched-tokens=2048"
+    - "--long-prefill-token-threshold=512"
+    - "--long-prefill-token-threshold-adaptive"
+    - "--max-cudagraph-capture-size=2048"
+    - "--compilation-config={\"cudagraph_mode\":\"FULL_AND_PIECEWISE\",\"cudagraph_capture_sizes\":[4,8,12,16,20,24,32,40,48,64,80,96,128,160,256,384,512,640,768,896,1024,1152,1280,1408,1536,1664,1792,1920,2048]}"
+    - "--disable-access-log-for-endpoints=/health,/metrics,/v1/models,/v1/chat/completions/render,/v1/completions/render"
+
+# 1x Decode replica: an 8-node (32-GPU) LeaderWorkerSet running TP=1, DP=32
+# (data_parallel_size_local=4, hybrid LB), EP=32 with `use-replayssm`,
+# latency-specialized decode, and the llm-d routing sidecar on port 8000
+# forwarding to local vLLM decode on port 8001 on every node.
+decode:
+  replicas: 1
+  num_nodes: 8
+  sidecar_image: "ghcr.io/llm-d/llm-d-router-disagg-sidecar:v1.0.0@sha256:83cdf20199485329baca89b69d78f695735855ed93412aeaeec325d2374ced04"
+  env:
+    ROLE: "decode"
+    VLLM_ENABLE_GEMM_RS: "0"
+  args:
+    - "--max-async-kv-loads-per-step=2"
+    - "--kv-cache-memory-bytes=97710505984"
+    - "--data-parallel-rpc-port=13345"
+    - "--additional-config={\"decode_backend\":\"latency_specialized\"}"
+    - "--use-replayssm"
+    - "--max-num-batched-tokens=192"
+    - "--max-cudagraph-capture-size=192"
+    - "--compilation-config={\"cudagraph_capture_sizes\":[6,12,18,24,30,36,42,48,54,60,66,72,78,84,90,96,102,108,114,120,126,132,138,144,150,156,162,168,174,180,186,192]}"
+    - "--disable-access-log-for-endpoints=/health,/metrics,/v1/models"
+
+router:
+  # llm-d Endpoint Picker (EPP v1.0.0).
+  epp_image: "ghcr.io/llm-d/llm-d-router-endpoint-picker:v1.0.0@sha256:024188e998f516879f68532016ca24fabca00afbdcc2af9a61b17634e197df2c"
+  # Envoy runs next to the EPP and is the data path in standalone mode.
+  envoy_image: "docker.io/envoyproxy/envoy:distroless-v1.33.2"
+  # Create a namespaced ServiceAccount, Role, and RoleBinding for the EPP to
+  # list and watch engine pods. Set to false if using a pre-bound `service_account`.
+  rbac:
+    create: true
+  # Optional: node selector for the router pod (it needs no accelerator).
+  node_selector: {}
+
+client:
+  # Set to false to deploy only the serving stack.
+  enabled: true
+  # Base image for the AgentX benchmark Job. When `aiperf` is not pre-installed
+  # in the image, the Job installs `aiperf` from pinned commit `1dfaea5f` at startup.
+  image: "docker.io/library/python:3.12"
+  # Concurrent agentic coding sessions.
+  concurrency: 960
+  # Measurement window in seconds, after the per-lane warmup.
+  benchmark_duration_s: 3600
+  warmup_requests_per_lane: 10
+  # Full 1M-context AgentX dataset.
+  dataset: "semianalysis_cc_traces_weka_062126"
+  cpu_request: "16"
+  cpu_limit: "64"
+  memory_request: "64Gi"
+  memory_limit: "256Gi"
+  # Optional: node selector for the client pod.
+  node_selector: {}

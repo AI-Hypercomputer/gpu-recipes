@@ -66,14 +66,10 @@ spec:
       {{- include "pd.priorityClass" . | nindent 6 }}
       {{- include "pd.serviceAccountName" . | nindent 6 }}
       enableServiceLinks: false
+      {{- with .Values.mooncake.master_node_selector }}
       nodeSelector:
-        cloud.google.com/gke-accelerator: {{ .Values.engine.accelerator }}
-        {{- with .Values.reservation }}
-        cloud.google.com/reservation-name: {{ . | quote }}
-        {{- end }}
-        {{- with .Values.node_selector }}
         {{- toYaml . | nindent 8 }}
-        {{- end }}
+      {{- end }}
       affinity:
         podAntiAffinity:
           preferredDuringSchedulingIgnoredDuringExecution:
@@ -88,10 +84,6 @@ spec:
                         - llm-d-mooncake-donor
                 topologyKey: kubernetes.io/hostname
       tolerations:
-        - key: nvidia.com/gpu
-          operator: Exists
-        - key: cloud.google.com/impending-node-termination
-          operator: Exists
         - key: kubernetes.io/arch
           operator: Equal
           value: arm64
@@ -112,8 +104,8 @@ spec:
               --enable_metric_reporting=true
               --metrics_port=8702
               --default_kv_lease_ttl=60000
-              --eviction_high_watermark_ratio=0.95
-              --eviction_ratio=0.10
+              --eviction_high_watermark_ratio={{ .Values.mooncake.eviction_high_watermark_ratio }}
+              --eviction_ratio={{ .Values.mooncake.eviction_ratio }}
           ports:
             - name: rpc
               containerPort: 8700
@@ -126,7 +118,7 @@ spec:
               protocol: TCP
           resources:
             requests:
-              cpu: "8"
+              cpu: "4"
               memory: 8Gi
             limits:
               cpu: "16"

@@ -1,5 +1,6 @@
 {{- if .Values.client.enabled }}
 {{- $name := .Release.Name }}
+{{- $expectedEndpoints := add (mul (int .Values.prefill.replicas) (int .Values.prefill.num_nodes)) (mul (int .Values.decode.replicas) (int .Values.decode.num_nodes)) }}
 apiVersion: batch/v1
 kind: Job
 metadata:
@@ -39,7 +40,6 @@ spec:
                       operator: In
                       values:
                         - llm-d-model-server
-                        - llm-d-model-server-worker
                         - llm-d-mooncake-donor
                 topologyKey: kubernetes.io/hostname
       tolerations:
@@ -57,11 +57,11 @@ spec:
           imagePullPolicy: IfNotPresent
           resources:
             requests:
-              cpu: "12"
-              memory: 32Gi
+              cpu: {{ .Values.client.cpu_request | quote }}
+              memory: {{ .Values.client.memory_request }}
             limits:
-              cpu: "32"
-              memory: 128Gi
+              cpu: {{ .Values.client.cpu_limit | quote }}
+              memory: {{ .Values.client.memory_limit }}
           command: ["/bin/bash", "-c"]
           args:
             - |
@@ -102,6 +102,30 @@ spec:
               fi
               unset HF_HUB_OFFLINE TRANSFORMERS_OFFLINE
               "${AIPERF_PYTHON}" -c 'import importlib.metadata as m; print("aiperf", m.version("aiperf"))' || true
+
+              echo "--- WAITING FOR EPP READY ENDPOINTS (expected={{ $expectedEndpoints }}) ---"
+              "${AIPERF_PYTHON}" - <<'PYEOF' || exit 1
+              import os, time, urllib.request
+              host = os.environ["SERVER_HOSTNAME"]
+              exp = int({{ $expectedEndpoints }})
+              for _ in range(360):
+                  try:
+                      with urllib.request.urlopen(f"http://{host}:9090/metrics", timeout=5) as r:
+                          txt = r.read().decode()
+                      ready = None
+                      for line in txt.splitlines():
+                          if line.startswith(("llm_d_epp_ready_endpoints ", "llm_d_epp_ready_endpoints{")):
+                              ready = (ready or 0.0) + float(line.rsplit(" ", 1)[1])
+                      if ready is not None and int(ready) >= exp:
+                          print(f"[llmd-health] ready={int(ready)}/{exp}", flush=True)
+                          break
+                      print(f"[llmd-health] ready={ready}/{exp}", flush=True)
+                  except Exception as e:
+                      print(f"[llmd-health] waiting: {e}", flush=True)
+                  time.sleep(5)
+              else:
+                  raise SystemExit("Timed out waiting for llm-d EPP ready endpoints")
+              PYEOF
 
               echo "--- DOWNLOADING TOKENIZER ---"
               "${HF_CLI}" download "${MODEL}" --include "tokenizer*" || true
@@ -194,6 +218,8 @@ spec:
               value: {{ include "pd.endpoint" . }}
             - name: MODEL
               value: {{ .Values.model | quote }}
+            - name: AIPERF_REQUIRED_SERVER_METRIC_PREFIX
+              value: "vllm:"
             - name: AIPERF_HTTP_CONNECTION_LIMIT
               value: "2500"
             - name: AIPERF_HTTP_TCP_KEEPIDLE

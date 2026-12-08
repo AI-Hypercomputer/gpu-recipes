@@ -87,6 +87,7 @@ spec:
       {{- else if .Values.service_account }}
       serviceAccountName: {{ .Values.service_account | quote }}
       {{- end }}
+      enableServiceLinks: false
       {{- with .Values.router.node_selector }}
       nodeSelector:
         {{- toYaml . | nindent 8 }}
@@ -119,11 +120,11 @@ spec:
             timeoutSeconds: 1
           resources:
             requests:
-              cpu: "1"
-              memory: 2Gi
+              cpu: "2"
+              memory: 4Gi
             limits:
-              cpu: "4"
-              memory: 8Gi
+              cpu: "12"
+              memory: 16Gi
           volumeMounts:
             - name: envoy-config
               mountPath: /etc/envoy
@@ -142,6 +143,10 @@ spec:
                 fieldRef:
                   apiVersion: v1
                   fieldPath: metadata.name
+            - name: GOGC
+              value: "400"
+            - name: GOMEMLIMIT
+              value: "20GiB"
           ports:
             - name: grpc
               containerPort: 9002
@@ -156,7 +161,10 @@ spec:
             - --endpoint-selector=app.kubernetes.io/instance={{ $name }},app.kubernetes.io/name=llm-d-model-server
             - --endpoint-target-ports=8000
             - --config-file=/etc/epp/plugins-config.yaml
+            - --v=1
+            - --grpc-port=9002
             - --grpc-health-port=9003
+            - --metrics-port=9090
             - --grpc-max-recv-msg-size=32MiB
             - --grpc-max-send-msg-size=32MiB
             - --tracing=false
@@ -170,8 +178,8 @@ spec:
             timeoutSeconds: 1
           resources:
             requests:
-              cpu: "1"
-              memory: 2Gi
+              cpu: "2"
+              memory: 4Gi
             limits:
               cpu: "12"
               memory: 24Gi
@@ -218,8 +226,8 @@ spec:
     {{- include "pd.labels" . | nindent 4 }}
     app.kubernetes.io/name: llm-d-router
 ---
-# Internal Service selecting prefill leader pods (:8000 for /health & /v1/models
-# passthrough, and :8089 for the EPP token-producer render servers).
+# Internal Service selecting prefill pods (:8000 for /health, /ping, /v1/models,
+# and /version passthrough from Envoy).
 apiVersion: v1
 kind: Service
 metadata:
@@ -233,10 +241,6 @@ spec:
     - name: http
       port: 8000
       targetPort: 8000
-      protocol: TCP
-    - name: render
-      port: {{ .Values.prefill.render_port }}
-      targetPort: {{ .Values.prefill.render_port }}
       protocol: TCP
   selector:
     {{- include "pd.labels" . | nindent 4 }}
