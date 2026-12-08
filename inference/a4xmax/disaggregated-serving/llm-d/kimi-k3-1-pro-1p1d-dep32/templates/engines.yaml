@@ -70,7 +70,7 @@ spec:
 {{- range $role := list "prefill" "decode" }}
 {{- $roleValues := index $.Values $role }}
 {{- $env := merge (deepCopy $roleValues.env) $.Values.engine.env }}
-{{- $leaderPort := ternary 8000 8001 (eq $role "prefill") }}
+{{- $enginePort := ternary 8000 8001 (eq $role "prefill") }}
 ---
 apiVersion: leaderworkerset.x-k8s.io/v1
 kind: LeaderWorkerSet
@@ -143,6 +143,10 @@ spec:
             command: ["/bin/bash", "-c"]
             args:
               - |
+                for _ in $(seq 1 120); do
+                  python3 -c 'import os,socket; socket.gethostbyname(os.environ["LWS_LEADER_ADDRESS"])' 2>/dev/null && break
+                  sleep 1
+                done
                 export PYTHONHASHSEED=42
                 export HF_HOME=/data/hf_hub
                 export HF_HUB_CACHE=/data/hf_hub/hub
@@ -150,7 +154,7 @@ spec:
                 export HF_HUB_OFFLINE=1
                 {{- end }}
                 export TMPDIR=/tmp
-                mkdir -p /data/hf_hub/hub /data/torch_compile_cache /tmp/vllm /tmp/deepgemm /tmp/flashinfer /tmp/triton /tmp/cuda
+                mkdir -p /data/hf_hub/hub /data/torch_compile_cache_f4c9618 /tmp/vllm /tmp/deepgemm /tmp/flashinfer /tmp/triton /tmp/cuda
 
                 echo "Prewarming trust_remote_code module cache (single process)..."
                 python3 -c '
@@ -163,26 +167,12 @@ spec:
                         print("prewarm skipped:", e, file=sys.stderr)
                 ' || true
 
-                {{- if eq $role "prefill" }}
-                vllm launch render {{ $modelRef | quote }} \
-                  --served-model-name={{ $.Values.model | quote }} \
-                  --download-dir=/data/hf_hub/hub \
-                  --trust-remote-code \
-                  --language-model-only \
-                  --disable-access-log-for-endpoints=/health,/metrics,/v1/models,/v1/chat/completions/render,/v1/completions/render \
-                  --api-server-count=32 \
-                  --host=0.0.0.0 \
-                  --port={{ $.Values.prefill.render_port }} >/tmp/vllm-render.log 2>&1 &
-                {{- end }}
-
                 exec vllm serve \
                   --host=0.0.0.0 \
-                  --port={{ $leaderPort }} \
-                  --nnodes=$(LWS_GROUP_SIZE) \
-                  --node-rank=0 \
-                  --master-addr=$(LWS_LEADER_ADDRESS) \
-                  --master-port=29501 \
+                  --port={{ $enginePort }} \
                   --download-dir=/data/hf_hub/hub \
+                  --data-parallel-address="${LWS_LEADER_ADDRESS}" \
+                  --data-parallel-start-rank=0 \
                   {{- range $.Values.engine.args }}
                   {{ . | quote }} \
                   {{- end }}
@@ -194,19 +184,11 @@ spec:
                   --served-model-name={{ $.Values.model | quote }}
             ports:
               - name: http
-                containerPort: {{ $leaderPort }}
+                containerPort: {{ $enginePort }}
                 protocol: TCP
               - name: nixl
                 containerPort: 5600
                 protocol: TCP
-              {{- if eq $role "prefill" }}
-              - name: kv-events
-                containerPort: 5557
-                protocol: TCP
-              - name: render
-                containerPort: {{ $.Values.prefill.render_port }}
-                protocol: TCP
-              {{- end }}
             env:
               - name: HUGGING_FACE_HUB_TOKEN
                 valueFrom:
@@ -251,7 +233,7 @@ spec:
             readinessProbe:
               httpGet:
                 path: /health
-                port: {{ $leaderPort }}
+                port: {{ $enginePort }}
               initialDelaySeconds: 30
               periodSeconds: 10
               timeoutSeconds: 10
@@ -298,7 +280,8 @@ spec:
           # on port 8000 with the EPP's chosen prefill endpoint in a header,
           # executes the prefill pass on the prefill engine, and forwards the
           # request with NIXL/Mooncake KV transfer parameters to local vLLM
-          # decode on port 8001.
+          # decode on port 8001. With --data-parallel-hybrid-lb, every decode
+          # pod runs its own HTTP server and sidecar.
           - name: routing-proxy
             image: {{ $.Values.decode.sidecar_image }}
             imagePullPolicy: IfNotPresent
@@ -307,13 +290,20 @@ spec:
               - --model-server-port=8001
               - --kv-connector=nixlv2
               - --zap-log-level=1
-              - --secure-proxy=false
+              - --secure-serving=false
+              - --max-idle-conns-per-host=1024
             env:
               - name: POD_IP
                 valueFrom:
                   fieldRef:
                     apiVersion: v1
                     fieldPath: status.podIP
+              - name: OTEL_SDK_DISABLED
+                value: "true"
+              - name: GOGC
+                value: "400"
+              - name: GOMEMLIMIT
+                value: "14GiB"
             ports:
               - name: proxy-http
                 containerPort: 8000
@@ -327,11 +317,11 @@ spec:
               timeoutSeconds: 2
             resources:
               requests:
-                cpu: "1"
-                memory: 2Gi
-              limits:
                 cpu: "4"
-                memory: 4Gi
+                memory: 8Gi
+              limits:
+                cpu: "16"
+                memory: 16Gi
           {{- end }}
         volumes:
           - name: dshm
@@ -372,7 +362,10 @@ spec:
     workerTemplate:
       metadata:
         labels:
-          app.kubernetes.io/name: llm-d-model-server-worker
+          # With --data-parallel-hybrid-lb, every worker pod serves its 4 local
+          # DP ranks on port 8000 (prefill vLLM or decode routing-proxy) and is
+          # discovered directly by the EPP.
+          app.kubernetes.io/name: llm-d-model-server
           {{- include "pd.labels" $ | nindent 10 }}
           llm-d.ai/role: {{ $role }}
           llm-d.ai/lws-role: worker
@@ -424,6 +417,10 @@ spec:
             command: ["/bin/bash", "-c"]
             args:
               - |
+                for _ in $(seq 1 120); do
+                  python3 -c 'import os,socket; socket.gethostbyname(os.environ["LWS_LEADER_ADDRESS"])' 2>/dev/null && break
+                  sleep 1
+                done
                 export PYTHONHASHSEED=42
                 export HF_HOME=/data/hf_hub
                 export HF_HUB_CACHE=/data/hf_hub/hub
@@ -431,7 +428,7 @@ spec:
                 export HF_HUB_OFFLINE=1
                 {{- end }}
                 export TMPDIR=/tmp
-                mkdir -p /data/hf_hub/hub /data/torch_compile_cache /tmp/vllm /tmp/deepgemm /tmp/flashinfer /tmp/triton /tmp/cuda
+                mkdir -p /data/hf_hub/hub /data/torch_compile_cache_f4c9618 /tmp/vllm /tmp/deepgemm /tmp/flashinfer /tmp/triton /tmp/cuda
 
                 echo "Prewarming trust_remote_code module cache (single process)..."
                 python3 -c '
@@ -446,13 +443,10 @@ spec:
 
                 exec vllm serve \
                   --host=0.0.0.0 \
-                  --port=8000 \
-                  --headless \
-                  --nnodes=$(LWS_GROUP_SIZE) \
-                  --node-rank=$(LWS_WORKER_INDEX) \
-                  --master-addr=$(LWS_LEADER_ADDRESS) \
-                  --master-port=29501 \
+                  --port={{ $enginePort }} \
                   --download-dir=/data/hf_hub/hub \
+                  --data-parallel-address="${LWS_LEADER_ADDRESS}" \
+                  --data-parallel-start-rank=$(( ${LWS_WORKER_INDEX:-0} * {{ $.Values.engine.gpus_per_node }} )) \
                   {{- range $.Values.engine.args }}
                   {{ . | quote }} \
                   {{- end }}
@@ -462,6 +456,13 @@ spec:
                   --model={{ $modelRef | quote }} \
                   --tokenizer={{ $modelRef | quote }} \
                   --served-model-name={{ $.Values.model | quote }}
+            ports:
+              - name: http
+                containerPort: {{ $enginePort }}
+                protocol: TCP
+              - name: nixl
+                containerPort: 5600
+                protocol: TCP
             env:
               - name: HUGGING_FACE_HUB_TOKEN
                 valueFrom:
@@ -503,6 +504,13 @@ spec:
               - name: {{ $k }}
                 value: {{ $v | toString | quote }}
               {{- end }}
+            readinessProbe:
+              httpGet:
+                path: /health
+                port: {{ $enginePort }}
+              initialDelaySeconds: 30
+              periodSeconds: 10
+              timeoutSeconds: 10
             resources:
               requests:
                 cpu: {{ $.Values.engine.cpu_request | quote }}
@@ -541,6 +549,48 @@ spec:
                   - NET_ADMIN
                   - SYS_RAWIO
                   - SYS_PTRACE
+          {{- if eq $role "decode" }}
+          - name: routing-proxy
+            image: {{ $.Values.decode.sidecar_image }}
+            imagePullPolicy: IfNotPresent
+            args:
+              - --port=8000
+              - --model-server-port=8001
+              - --kv-connector=nixlv2
+              - --zap-log-level=1
+              - --secure-serving=false
+              - --max-idle-conns-per-host=1024
+            env:
+              - name: POD_IP
+                valueFrom:
+                  fieldRef:
+                    apiVersion: v1
+                    fieldPath: status.podIP
+              - name: OTEL_SDK_DISABLED
+                value: "true"
+              - name: GOGC
+                value: "400"
+              - name: GOMEMLIMIT
+                value: "14GiB"
+            ports:
+              - name: proxy-http
+                containerPort: 8000
+                protocol: TCP
+            readinessProbe:
+              httpGet:
+                path: /health
+                port: 8000
+              initialDelaySeconds: 5
+              periodSeconds: 10
+              timeoutSeconds: 2
+            resources:
+              requests:
+                cpu: "4"
+                memory: 8Gi
+              limits:
+                cpu: "16"
+                memory: 16Gi
+          {{- end }}
         volumes:
           - name: dshm
             emptyDir:

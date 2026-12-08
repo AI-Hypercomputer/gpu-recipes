@@ -1,0 +1,11 @@
+apiVersion: v2
+name: kimi-k3-1-pro-vllm-llm-d-pd-1p1d-dep32
+description: >-
+  Kimi-K3.1-Pro (moonshotai/Kimi-K3.1-Pro) with vLLM on GKE A4X-MAX (NVIDIA
+  GB300 NVL72), served with llm-d prefill/decode disaggregation (1 prefill
+  DEP32 replica + 1 decode DEP32 replica across 16 nodes / 64 GPUs with
+  data-parallel hybrid load balancing), Mooncake RDMA KV store + NIXL KV
+  transfer, DSpark K=5 block speculative decoding, and llm-d v1.0.0 standalone
+  Endpoint Picker routing, plus an InferenceX AgentX benchmark client.
+type: application
+version: 0.1.0
