@@ -12,14 +12,17 @@
 # See the License for the specific language governing permissions and
 # limitations under the License.
 
-# Single-GPU GKE Deployment and Service for NVIDIA Nemotron 3.5 Decision 8B on
-# G4 (NVIDIA RTX PRO 6000 Blackwell Server Edition).
+# Single-GPU GKE Deployment and Service for NVIDIA Nemotron 3.5 Decision 8B
+# (BF16 checkpoint; served as FP8 at load by default, or remove --quantization
+# fp8_per_tensor for BF16; use vllm-deployment-nvfp4.yaml for the NVFP4
+# checkpoint) on G4 (NVIDIA RTX PRO 6000 Blackwell Server Edition).
 #
 # Before applying:
-# 1. Replace <VLLM_IMAGE> with the GA vLLM container image (pinned by tag or digest).
-# 2. Replace <MODEL_URI> with the public Hugging Face model ID. To serve weights
-#    staged elsewhere, add an initContainer or volume that places them in the
-#    pod and pass that path instead.
+# 1. Replace <VLLM_IMAGE> with the GA vLLM container image (vllm >= 0.35, pinned
+#    by tag or digest).
+# 2. Replace <MODEL_URI> with the public BF16 Hugging Face model ID. To serve
+#    weights staged elsewhere, add an initContainer or volume that places them
+#    in the pod and pass that path instead.
 # 3. Scale spec.replicas linearly (up to 8 per g4-standard-384 node) for higher
 #    aggregate throughput; bidirectional attention allocates no KV cache, so
 #    stateless load balancing scales without KV-aware routing.
@@ -61,7 +64,9 @@ spec:
         # ships FlashAttention-2 PTX without native sm_120 cubins (vLLM PR #33992).
         # Remove once the host driver is R595+ (vLLM prepends /usr/local/cuda/compat
         # without checking host driver version) or FA2 includes sm_120 cubins, or
-        # omit this variable and pass `--attention-backend TRITON_ATTN` as fallback.
+        # omit this variable and pass `--attention-backend TRITON_ATTN` as a
+        # fallback for unpacked requests only (packed requests require FLASH_ATTN
+        # and return HTTP 400 on TRITON_ATTN).
         - name: VLLM_ENABLE_CUDA_COMPATIBILITY
           value: "1"
         - name: HF_HOME
@@ -81,10 +86,14 @@ spec:
         # Unpacked layout (default, highest accuracy): reads each question with
         # the state independently. Use `state_sees_no_questions` for the packed
         # layout, which reads the state once across all questions in a request.
+        # Individual /v1/systemone requests can also override this per request
+        # with `"read_kwargs": {"decision_attention_layout": "..."}`.
         - "--hf-overrides.decision_attention_layout"
         - "state_sees_own_question"
         - "--dtype"
         - "bfloat16"
+        # Quantizes BF16 weights to FP8 at load.
+        # Remove these two lines for BF16.
         - "--quantization"
         - "fp8_per_tensor"
         - "--max-model-len"
@@ -142,7 +151,7 @@ spec:
           mountPath: /dev/shm
       volumes:
       # Pod-scoped cache (~16 GiB per replica). For 8 replicas on one
-      # g4-standard-384 node, provision >= 300 GB boot disk (or Local SSD) or
+      # g4-standard-384 node, provision >= 400 GB boot disk (or Local SSD) or
       # replace with a node-shared hostPath to download weights once per node.
       - name: model-cache
         emptyDir: {}
