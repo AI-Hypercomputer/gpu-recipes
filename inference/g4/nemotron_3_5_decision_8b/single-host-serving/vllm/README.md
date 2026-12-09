@@ -35,7 +35,7 @@ Nemotron 3.5 Decision scores typed questions (`choice`, `noul`, `score`) over a 
 * GKE with Container-Optimized OS and NVIDIA GPU driver `580.x` (CUDA 13.0; tested on `580.105.08` and `580.173.02`).
 * G4 node pool (`g4-standard-48` with 1x NVIDIA RTX PRO 6000 Blackwell Server Edition, or `g4-standard-384` with 8x RTX PRO 6000 for multi-replica horizontal scaling).
 * Node boot disk for NVFP4: each replica caches `~7 GiB` (`~56 GiB` across 8 pod-scoped `emptyDir` replicas on one `g4-standard-384` node, plus unpacked container image layers); `--disk-size=200` covers both single-replica and 8-replica NVFP4 deployments.
-* Node boot disk for BF16 or FP8 at load: each replica caches `~16 GiB` (`~127 GiB` across 8 pod-scoped `emptyDir` replicas on one `g4-standard-384` node). Provision at least `--disk-size=200` for single-replica nodes and at least `--disk-size=300` for 8-replica nodes, attach Local SSDs with `--ephemeral-storage-local-ssd=count=32` (`count=4` on `g4-standard-48`; omitting `count` attaches zero Local SSDs on G4), or switch `model-cache` in the manifest to a node-shared `hostPath`.
+* Node boot disk for BF16 or FP8 at load: each replica caches `~16 GiB` (`~127 GiB` across 8 pod-scoped `emptyDir` replicas on one `g4-standard-384` node). Provision at least `--disk-size=200` for single-replica nodes and at least `--disk-size=400` for 8-replica nodes, attach Local SSDs with `--ephemeral-storage-local-ssd=count=32` (`count=4` on `g4-standard-48`; omitting `count` attaches zero Local SSDs on G4), or switch `model-cache` in the manifest to a node-shared `hostPath`.
 * vLLM container with `NemotronForDecision` support (`vllm >= 0.35`, CUDA 13.2). One container image serves NVFP4, FP8 at load, and BF16. Replace `<VLLM_IMAGE>` and `<MODEL_URI>` in [`vllm-deployment-nvfp4.yaml`](vllm-deployment-nvfp4.yaml) or [`vllm-deployment.yaml`](vllm-deployment.yaml) with the published GA container digest and model reference.
 
 <a name="configuration"></a>
@@ -49,9 +49,9 @@ Nemotron 3.5 Decision scores typed questions (`choice`, `noul`, `score`) over a 
 | [`vllm-deployment.yaml`](vllm-deployment.yaml) | Single-GPU GKE Deployment and ClusterIP Service for the BF16 checkpoint quantized to FP8 at load (`--quantization fp8_per_tensor`) or served in BF16. |
 | [`bench_systemone.py`](bench_systemone.py) | Stdlib-only closed-loop `/v1/systemone` concurrency sweep, boundary probe, and AIPerf `inputs-json` exporter. |
 
-Both manifests create the same `nemotron-3-5-decision-vllm` Deployment and ClusterIP Service on port `8000` and share these operational defaults:
+Apply one manifest per namespace because both create the same `nemotron-3-5-decision-vllm` Deployment and ClusterIP Service on port `8000`. Both manifests share these operational defaults:
 
-* `--max-model-len 131072 --max-num-batched-tokens 131072` keeps the serving limit aligned with the checkpoint maximum so requests above 8,192 tokens do not fail with HTTP 400 when bidirectional attention disables chunked prefill. This release is designed around inputs up to about 64K tokens, and raising the serving limit to 131,072 avoids HTTP 400 rejections on longer requests.
+* `--max-model-len 131072 --max-num-batched-tokens 131072` keeps the serving limit aligned with the checkpoint maximum so requests above 8,192 tokens do not fail with HTTP 400 when bidirectional attention disables chunked prefill. The serving limit only controls which requests the server accepts. Check the model card for validated input lengths, and verify decision quality on your own long inputs before relying on requests near the limit.
 * `VLLM_ENABLE_CUDA_COMPATIBILITY=1` activates the container's CUDA 13.2 forward-compatibility library on GKE `580.x` drivers for default `FLASH_ATTN` without modifying `LD_LIBRARY_PATH`. Remove `VLLM_ENABLE_CUDA_COMPATIBILITY=1` once GKE node drivers reach `R595+` (or once FlashAttention-2 ships native `sm_120` cubins).
 * Horizontal scaling uses `spec.replicas` (up to 8 replicas per `g4-standard-384` node) with zero inter-GPU communication.
 * Cap per-replica concurrency at your gateway or autoscaler rather than relying on `--max-num-seqs 1024` to avoid unbounded queueing latency.
@@ -64,7 +64,7 @@ The same vLLM container image serves all three precisions. Pick the manifest tha
 
 | Precision | Manifest | Checkpoint | Key settings | Accuracy and speed profile |
 | :--- | :--- | :--- | :--- | :--- |
-| NVFP4 (recommended on Blackwell) | [`vllm-deployment-nvfp4.yaml`](vllm-deployment-nvfp4.yaml) | NVFP4 checkpoint | Omit `--dtype` and `--quantization`; set `VLLM_BATCH_INVARIANT=1` on RTX PRO 6000 | Close to BF16 accuracy; highest throughput and lowest GPU weight memory on Blackwell GPUs. |
+| NVFP4 (highest throughput on Blackwell) | [`vllm-deployment-nvfp4.yaml`](vllm-deployment-nvfp4.yaml) | NVFP4 checkpoint | Omit `--dtype` and `--quantization`; set `VLLM_BATCH_INVARIANT=1` on RTX PRO 6000 | Close to BF16 accuracy; highest throughput and lowest GPU weight memory on Blackwell GPUs. |
 | FP8 at load | [`vllm-deployment.yaml`](vllm-deployment.yaml) | BF16 checkpoint | `--dtype bfloat16 --quantization fp8_per_tensor` | Very close to BF16 accuracy; higher throughput and lower GPU weight memory than BF16. |
 | BF16 | [`vllm-deployment.yaml`](vllm-deployment.yaml) | BF16 checkpoint | `--dtype bfloat16` (remove `--quantization fp8_per_tensor`) | Reference accuracy baseline. |
 
@@ -158,15 +158,15 @@ kubectl create secret generic hf-secret \
 
 [Back to Top](#table-of-contents)
 
-1. Set `<VLLM_IMAGE>` and `<MODEL_URI>` in your chosen manifest and apply it. Use [`vllm-deployment-nvfp4.yaml`](vllm-deployment-nvfp4.yaml) for the NVFP4 checkpoint (recommended on Blackwell G4), or [`vllm-deployment.yaml`](vllm-deployment.yaml) for FP8 at load (or BF16 by removing `--quantization fp8_per_tensor`):
+1. Set `<VLLM_IMAGE>` and `<MODEL_URI>` in your chosen manifest and apply it. Use [`vllm-deployment-nvfp4.yaml`](vllm-deployment-nvfp4.yaml) for the NVFP4 checkpoint (highest throughput on Blackwell G4), or [`vllm-deployment.yaml`](vllm-deployment.yaml) for FP8 at load (or BF16 by removing `--quantization fp8_per_tensor`):
 
 ```bash
 cd "${RECIPE_ROOT}"
 
-# Recommended on Blackwell (NVFP4 checkpoint):
+# NVFP4 checkpoint (highest throughput on Blackwell):
 kubectl apply -f vllm-deployment-nvfp4.yaml
 
-# Alternative (BF16 checkpoint served as FP8 at load, or BF16 without --quantization):
+# BF16 checkpoint served as FP8 at load (or BF16 without --quantization):
 # kubectl apply -f vllm-deployment.yaml
 
 kubectl rollout status deployment/nemotron-3-5-decision-vllm --timeout=900s
@@ -279,7 +279,7 @@ You can also benchmark `/v1/systemone` with [AIPerf](https://github.com/ai-dynam
 ```bash
 kubectl exec nemotron-bench-client -- pip install -q "aiperf>=0.13.0"
 
-# Generate 64 multi-question payloads (4,096-token state, 8 questions per request):
+# Generate 64 packed multi-question payloads (4,096-token state, 8 questions per request; requires FLASH_ATTN, omit --decision-attention-layout on TRITON_ATTN):
 kubectl exec nemotron-bench-client -- python3 /tmp/bench_systemone.py \
   --model nemotron-decide \
   --questions-per-req 8 \
