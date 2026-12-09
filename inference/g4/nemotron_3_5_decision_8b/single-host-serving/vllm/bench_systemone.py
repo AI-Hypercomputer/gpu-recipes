@@ -37,6 +37,30 @@ import time
 import urllib.parse
 
 
+DECISION_ATTENTION_LAYOUTS = (
+    "state_sees_own_question",
+    "state_sees_no_questions",
+)
+
+
+def _systemone_payload(
+    model: str,
+    state: str,
+    questions: dict[str, dict],
+    decision_attention_layout: str = "",
+) -> dict:
+  payload: dict = {
+      "model": model,
+      "state": state,
+      "questions": questions,
+  }
+  if decision_attention_layout:
+    payload["read_kwargs"] = {
+        "decision_attention_layout": decision_attention_layout,
+    }
+  return payload
+
+
 def _make_questions(count: int) -> dict[str, dict]:
   base = [
       (
@@ -179,15 +203,17 @@ def run_tier(
     questions_per_req: int,
     state_tokens: int,
     warmup: int,
+    decision_attention_layout: str = "",
 ) -> dict:
   questions = _make_questions(questions_per_req)
   payloads = [
       json.dumps(
-          {
-              "model": model,
-              "state": _make_state(state_tokens, i),
-              "questions": questions,
-          },
+          _systemone_payload(
+              model=model,
+              state=_make_state(state_tokens, i),
+              questions=questions,
+              decision_attention_layout=decision_attention_layout,
+          ),
           separators=(",", ":"),
       ).encode("utf-8")
       for i in range(max(warmup, num_requests))
@@ -243,7 +269,7 @@ def run_tier(
   ok = len(latencies_ms)
   req_per_s = ok / wall_s if wall_s > 0 else 0.0
   q_per_s = req_per_s * questions_per_req
-  return {
+  row: dict = {
       "concurrency": concurrency,
       "questions_per_req": questions_per_req,
       "state_tokens_target": state_tokens,
@@ -267,6 +293,9 @@ def run_tier(
       "p95_ms": _percentile_ms(latencies_ms, 95),
       "p99_ms": _percentile_ms(latencies_ms, 99),
   }
+  if decision_attention_layout:
+    row["decision_attention_layout"] = decision_attention_layout
+  return row
 
 
 def _post_probe(pool: _ConnPool, path: str, payload: dict) -> tuple[dict, dict | None]:
@@ -296,7 +325,11 @@ def _post_probe(pool: _ConnPool, path: str, payload: dict) -> tuple[dict, dict |
   return rec, data
 
 
-def run_boundary_checks(pool: _ConnPool, model: str) -> dict:
+def run_boundary_checks(
+    pool: _ConnPool,
+    model: str,
+    decision_attention_layout: str = "",
+) -> dict:
   """Probes /v1/decisions, long context scaling, and 256/257 options."""
   out: dict = {}
 
@@ -327,16 +360,17 @@ def run_boundary_checks(pool: _ConnPool, model: str) -> dict:
     rec, data = _post_probe(
         pool,
         "/v1/systemone",
-        {
-            "model": model,
-            "state": _make_state(tok, 999),
-            "questions": {
+        _systemone_payload(
+            model=model,
+            state=_make_state(tok, 999),
+            questions={
                 "refund": {
                     "type": "noul",
                     "instructions": "Is the customer asking for a refund?",
                 }
             },
-        },
+            decision_attention_layout=decision_attention_layout,
+        ),
     )
     rec = {"target_tokens": tok, **rec}
     if data is not None:
@@ -355,17 +389,18 @@ def run_boundary_checks(pool: _ConnPool, model: str) -> dict:
     rec, data = _post_probe(
         pool,
         "/v1/systemone",
-        {
-            "model": model,
-            "state": "Customer was charged twice on their card and wants a refund.",
-            "questions": {
+        _systemone_payload(
+            model=model,
+            state="Customer was charged twice on their card and wants a refund.",
+            questions={
                 "route": {
                     "type": "choice",
                     "instructions": "Pick the exact department for this ticket.",
                     "criteria": criteria,
                 }
             },
-        },
+            decision_attention_layout=decision_attention_layout,
+        ),
     )
     rec = {"options": n_opts, **rec}
     if data is not None:
@@ -407,6 +442,7 @@ def export_aiperf_inputs(
     num_requests: int,
     questions_per_req: int,
     state_tokens: int,
+    decision_attention_layout: str = "",
 ) -> None:
   """Writes /v1/systemone payloads in AIPerf inputs-json format."""
   questions = _make_questions(questions_per_req)
@@ -415,11 +451,12 @@ def export_aiperf_inputs(
           {
               "session_id": f"req_{i}",
               "payloads": [
-                  {
-                      "model": model,
-                      "state": _make_state(state_tokens, i),
-                      "questions": questions,
-                  }
+                  _systemone_payload(
+                      model=model,
+                      state=_make_state(state_tokens, i),
+                      questions=questions,
+                      decision_attention_layout=decision_attention_layout,
+                  )
               ],
           }
           for i in range(num_requests)
@@ -465,6 +502,15 @@ def main() -> None:
       action="store_true",
       help="Also probe /v1/decisions, long contexts, and 256/257 options.",
   )
+  ap.add_argument(
+      "--decision-attention-layout",
+      default=None,
+      choices=DECISION_ATTENTION_LAYOUTS,
+      help=(
+          "Optional per-request read_kwargs.decision_attention_layout for"
+          " /v1/systemone payloads. Omit to use the server default."
+      ),
+  )
   ap.add_argument("--output", default="", help="Write the full report as JSON.")
   ap.add_argument(
       "--export-aiperf-inputs",
@@ -475,6 +521,7 @@ def main() -> None:
       ),
   )
   args = ap.parse_args()
+  layout = args.decision_attention_layout or ""
 
   if args.questions_per_req < 1:
     ap.error("--questions-per-req must be 1 or greater")
@@ -497,16 +544,17 @@ def main() -> None:
         num_requests=args.min_requests,
         questions_per_req=args.questions_per_req,
         state_tokens=args.state_tokens,
+        decision_attention_layout=layout,
     )
-    print(
-        json.dumps({
-            "exported_aiperf_inputs": args.export_aiperf_inputs,
-            "sessions": args.min_requests,
-            "questions_per_req": args.questions_per_req,
-            "state_tokens_target": args.state_tokens,
-        }),
-        flush=True,
-    )
+    summary = {
+        "exported_aiperf_inputs": args.export_aiperf_inputs,
+        "sessions": args.min_requests,
+        "questions_per_req": args.questions_per_req,
+        "state_tokens_target": args.state_tokens,
+    }
+    if layout:
+      summary["decision_attention_layout"] = layout
+    print(json.dumps(summary), flush=True)
     return
 
   # A bare host:port parses with the host as the URL scheme, so add http://.
@@ -528,6 +576,8 @@ def main() -> None:
     ap.error("--concurrencies values must be 1 or greater")
 
   report: dict = {"base_url": base_url, "model": args.model, "tiers": []}
+  if layout:
+    report["decision_attention_layout"] = layout
   try:
     for c in concurrencies:
       n_req = max(args.min_requests, 10 * c)
@@ -540,6 +590,7 @@ def main() -> None:
           questions_per_req=args.questions_per_req,
           state_tokens=args.state_tokens,
           warmup=args.warmup,
+          decision_attention_layout=layout,
       )
       report["tiers"].append(row)
       print(json.dumps(row), flush=True)
@@ -550,13 +601,16 @@ def main() -> None:
         _post_probe(
             pool,
             "/v1/systemone",
-            {
-                "model": args.model,
-                "state": _make_state(200, 0),
-                "questions": _make_questions(1),
-            },
+            _systemone_payload(
+                model=args.model,
+                state=_make_state(200, 0),
+                questions=_make_questions(1),
+                decision_attention_layout=layout,
+            ),
         )
-      report["boundaries"] = run_boundary_checks(pool, args.model)
+      report["boundaries"] = run_boundary_checks(
+          pool, args.model, decision_attention_layout=layout
+      )
       print(json.dumps({"boundaries": report["boundaries"]}), flush=True)
   finally:
     # Keep the tiers that finished even when a later step fails.

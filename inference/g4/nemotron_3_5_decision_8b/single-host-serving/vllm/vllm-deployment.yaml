@@ -16,7 +16,7 @@
 # G4 (NVIDIA RTX PRO 6000 Blackwell Server Edition).
 #
 # Before applying:
-# 1. Replace <VLLM_IMAGE> with the GA vLLM container image (pinned by tag or digest).
+# 1. Replace <VLLM_IMAGE> with the GA vLLM container image (vllm >= 0.35, pinned by tag or digest).
 # 2. Replace <MODEL_URI> with the public Hugging Face model ID. To serve weights
 #    staged elsewhere, add an initContainer or volume that places them in the
 #    pod and pass that path instead.
@@ -61,7 +61,9 @@ spec:
         # ships FlashAttention-2 PTX without native sm_120 cubins (vLLM PR #33992).
         # Remove once the host driver is R595+ (vLLM prepends /usr/local/cuda/compat
         # without checking host driver version) or FA2 includes sm_120 cubins, or
-        # omit this variable and pass `--attention-backend TRITON_ATTN` as fallback.
+        # omit this variable and pass `--attention-backend TRITON_ATTN` as a
+        # fallback for unpacked requests only (packed requests require FLASH_ATTN
+        # and return HTTP 400 on TRITON_ATTN).
         - name: VLLM_ENABLE_CUDA_COMPATIBILITY
           value: "1"
         - name: HF_HOME
@@ -81,6 +83,8 @@ spec:
         # Unpacked layout (default, highest accuracy): reads each question with
         # the state independently. Use `state_sees_no_questions` for the packed
         # layout, which reads the state once across all questions in a request.
+        # Individual /v1/systemone requests can also override this per request
+        # with `"read_kwargs": {"decision_attention_layout": "..."}`.
         - "--hf-overrides.decision_attention_layout"
         - "state_sees_own_question"
         - "--dtype"

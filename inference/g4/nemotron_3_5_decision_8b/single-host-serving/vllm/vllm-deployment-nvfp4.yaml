@@ -1,0 +1,175 @@
+# Copyright 2026 Google LLC
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+
+# Single-GPU GKE Deployment and Service for NVIDIA Nemotron 3.5 Decision 8B
+# (NVFP4 checkpoint) on G4 (NVIDIA RTX PRO 6000 Blackwell Server Edition).
+#
+# Before applying:
+# 1. Replace <VLLM_IMAGE> with the GA vLLM container image (vllm >= 0.35, pinned
+#    by tag or digest).
+# 2. Replace <MODEL_URI> with the public NVFP4 Hugging Face model ID. To serve
+#    weights staged elsewhere, add an initContainer or volume that places them
+#    in the pod and pass that path instead.
+# 3. Omit --dtype and --quantization; the NVFP4 checkpoint config supplies
+#    precision metadata automatically.
+# 4. Scale spec.replicas linearly (up to 8 per g4-standard-384 node) for higher
+#    aggregate throughput; bidirectional attention allocates no KV cache, so
+#    stateless load balancing scales without KV-aware routing.
+apiVersion: apps/v1
+kind: Deployment
+metadata:
+  name: nemotron-3-5-decision-vllm
+  labels:
+    app: nemotron-3-5-decision-vllm
+spec:
+  replicas: 1
+  # Prevent single-GPU g4-standard-48 deadlocks during in-place config updates.
+  # When scaling to 8 replicas on g4-standard-384, raise maxUnavailable (for
+  # example 25%) to avoid serialized cold rollouts.
+  strategy:
+    type: RollingUpdate
+    rollingUpdate:
+      maxSurge: 0
+      maxUnavailable: 1
+  selector:
+    matchLabels:
+      app: nemotron-3-5-decision-vllm
+  template:
+    metadata:
+      labels:
+        app: nemotron-3-5-decision-vllm
+    spec:
+      nodeSelector:
+        cloud.google.com/gke-accelerator: nvidia-rtx-pro-6000
+      tolerations:
+      - key: nvidia.com/gpu
+        operator: Exists
+        effect: NoSchedule
+      containers:
+      - name: vllm
+        image: "<VLLM_IMAGE>"
+        env:
+        # Required on GKE 580.x host drivers when a CUDA 13.2+ vLLM container
+        # ships FlashAttention-2 PTX without native sm_120 cubins (vLLM PR #33992).
+        # Remove once the host driver is R595+ (vLLM prepends /usr/local/cuda/compat
+        # without checking host driver version) or FA2 includes sm_120 cubins, or
+        # omit this variable and pass `--attention-backend TRITON_ATTN` as a
+        # fallback for unpacked requests only (packed requests require FLASH_ATTN
+        # and return HTTP 400 on TRITON_ATTN).
+        - name: VLLM_ENABLE_CUDA_COMPATIBILITY
+          value: "1"
+        # Required for NVFP4 on NVIDIA RTX PRO 6000 so that a question returns
+        # identical probabilities whether asked alone or batched with other
+        # questions. Not needed for BF16 or FP8 at load.
+        - name: VLLM_BATCH_INVARIANT
+          value: "1"
+        - name: HF_HOME
+          value: "/tmp/hf-cache"
+        - name: XDG_CACHE_HOME
+          value: "/tmp/hf-cache"
+        - name: HF_TOKEN
+          valueFrom:
+            secretKeyRef:
+              name: hf-secret
+              key: hf_api_token
+              optional: true
+        command: ["vllm", "serve", "<MODEL_URI>"]
+        args:
+        - "--served-model-name"
+        - "nemotron-decide"
+        # Unpacked layout (default, highest accuracy): reads each question with
+        # the state independently. Use `state_sees_no_questions` for the packed
+        # layout, which reads the state once across all questions in a request.
+        # Individual /v1/systemone requests can also override this per request
+        # with `"read_kwargs": {"decision_attention_layout": "..."}`.
+        - "--hf-overrides.decision_attention_layout"
+        - "state_sees_own_question"
+        - "--max-model-len"
+        - "131072"
+        - "--max-num-batched-tokens"
+        - "131072"
+        - "--max-num-seqs"
+        - "1024"
+        - "--gpu-memory-utilization"
+        - "0.85"
+        - "--seed"
+        - "0"
+        - "--host"
+        - "0.0.0.0"
+        - "--port"
+        - "8000"
+        ports:
+        - containerPort: 8000
+          name: http
+        resources:
+          requests:
+            cpu: "12"
+            memory: "64Gi"
+            # Covers the pod-scoped NVFP4 weight cache (~7 GiB per replica), so
+            # a node without enough disk leaves the pod Pending instead of
+            # evicting it mid-download.
+            ephemeral-storage: "10Gi"
+            nvidia.com/gpu: "1"
+          limits:
+            cpu: "24"
+            memory: "128Gi"
+            nvidia.com/gpu: "1"
+        startupProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          periodSeconds: 10
+          failureThreshold: 90
+        readinessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          periodSeconds: 5
+          failureThreshold: 3
+        livenessProbe:
+          httpGet:
+            path: /health
+            port: 8000
+          periodSeconds: 10
+          timeoutSeconds: 5
+          failureThreshold: 6
+        volumeMounts:
+        - name: model-cache
+          mountPath: /tmp/hf-cache
+        - name: dshm
+          mountPath: /dev/shm
+      volumes:
+      # Pod-scoped cache (~7 GiB per replica, ~56 GiB for 8 replicas on one
+      # g4-standard-384 node). Provision >= 200 GB boot disk (or Local SSD), or
+      # replace with a node-shared hostPath to download weights once per node.
+      - name: model-cache
+        emptyDir: {}
+      - name: dshm
+        emptyDir:
+          medium: Memory
+          sizeLimit: 16Gi
+---
+apiVersion: v1
+kind: Service
+metadata:
+  name: nemotron-3-5-decision-vllm
+  labels:
+    app: nemotron-3-5-decision-vllm
+spec:
+  selector:
+    app: nemotron-3-5-decision-vllm
+  ports:
+  - name: http
+    port: 8000
+    targetPort: 8000
