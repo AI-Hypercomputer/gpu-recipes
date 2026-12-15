@@ -17,13 +17,12 @@
 # fp8_per_tensor for BF16; use vllm-deployment-nvfp4.yaml for the NVFP4
 # checkpoint) on G4 (NVIDIA RTX PRO 6000 Blackwell Server Edition).
 #
-# Before applying:
-# 1. Replace <VLLM_IMAGE> with the GA vLLM container image (vllm >= 0.35, pinned
-#    by tag or digest).
-# 2. Replace <MODEL_URI> with the public BF16 Hugging Face model ID. To serve
-#    weights staged elsewhere, add an initContainer or volume that places them
-#    in the pod and pass that path instead.
-# 3. Scale spec.replicas linearly (up to 8 per g4-standard-384 node) for higher
+# Notes:
+# 1. Uses the public vLLM image (`vllm/vllm-openai:nemotron-3.5-decision-8b`)
+#    and public ungated BF16 checkpoint
+#    (`nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16`). Pin by digest or add an
+#    initContainer/volume for private or pre-staged weights.
+# 2. Scale spec.replicas linearly (up to 8 per g4-standard-384 node) for higher
 #    aggregate throughput; bidirectional attention allocates no KV cache, so
 #    stateless load balancing scales without KV-aware routing.
 apiVersion: apps/v1
@@ -58,7 +57,7 @@ spec:
         effect: NoSchedule
       containers:
       - name: vllm
-        image: "<VLLM_IMAGE>"
+        image: "vllm/vllm-openai:nemotron-3.5-decision-8b"
         env:
         # Required on GKE 580.x host drivers when a CUDA 13.2+ vLLM container
         # ships FlashAttention-2 PTX without native sm_120 cubins (vLLM PR #33992).
@@ -79,7 +78,7 @@ spec:
               name: hf-secret
               key: hf_api_token
               optional: true
-        command: ["vllm", "serve", "<MODEL_URI>"]
+        command: ["vllm", "serve", "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16"]
         args:
         - "--served-model-name"
         - "nemotron-decide"
