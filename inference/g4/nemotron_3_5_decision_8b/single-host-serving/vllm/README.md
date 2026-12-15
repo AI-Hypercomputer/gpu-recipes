@@ -4,6 +4,8 @@ This recipe serves NVIDIA Nemotron 3.5 Decision 8B (`NemotronForDecision`, 8.49B
 
 Nemotron 3.5 Decision scores typed questions (`choice`, `noul`, `score`) over a state, through `/v1/systemone` and `/v1/decisions`. Because the model allocates no KV cache (`is_causal: false`, `use_cache: false`) and fits on a single 96 GB RTX PRO 6000 in BF16, FP8, or NVFP4, deploy stateless 1-GPU replicas behind a Kubernetes Service or raw-JSON pass-through Gateway instead of KV-aware routing.
 
+Public checkpoints are published on Hugging Face ([`nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4) and [`nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16)) and in [Google Cloud Model Garden](https://console.cloud.google.com/agent-platform/publishers/nvidia/model-garden/nemotron-3.5).
+
 > [!NOTE]
 > On GKE nodes running NVIDIA driver `580.x` (CUDA 13.0) with a CUDA 13.2+ vLLM container whose FlashAttention-2 binary lacks native `sm_120` cubins, set `VLLM_ENABLE_CUDA_COMPATIBILITY=1` (default in both manifests; no `LD_LIBRARY_PATH` override is needed with `vllm serve`). Remove `VLLM_ENABLE_CUDA_COMPATIBILITY=1` once the host driver moves to `R595+`, or omit it and pass `--attention-backend TRITON_ATTN` as a fallback for unpacked requests only (packed requests require `FLASH_ATTN` and return HTTP 400 on `TRITON_ATTN`).
 
@@ -36,7 +38,7 @@ Nemotron 3.5 Decision scores typed questions (`choice`, `noul`, `score`) over a 
 * G4 node pool (`g4-standard-48` with 1x NVIDIA RTX PRO 6000 Blackwell Server Edition, or `g4-standard-384` with 8x RTX PRO 6000 for multi-replica horizontal scaling).
 * Node boot disk for NVFP4: each replica caches `~7 GiB` (`~56 GiB` across 8 pod-scoped `emptyDir` replicas on one `g4-standard-384` node, plus unpacked container image layers); `--disk-size=200` covers both single-replica and 8-replica NVFP4 deployments.
 * Node boot disk for BF16 or FP8 at load: each replica caches `~16 GiB` (`~127 GiB` across 8 pod-scoped `emptyDir` replicas on one `g4-standard-384` node). Provision at least `--disk-size=200` for single-replica nodes and at least `--disk-size=400` for 8-replica nodes, attach Local SSDs with `--ephemeral-storage-local-ssd=count=32` (`count=4` on `g4-standard-48`; omitting `count` attaches zero Local SSDs on G4), or switch `model-cache` in the manifest to a node-shared `hostPath`.
-* vLLM container with `NemotronForDecision` support (`vllm >= 0.35`, CUDA 13.2). One container image serves NVFP4, FP8 at load, and BF16. Replace `<VLLM_IMAGE>` and `<MODEL_URI>` in [`vllm-deployment-nvfp4.yaml`](vllm-deployment-nvfp4.yaml) or [`vllm-deployment.yaml`](vllm-deployment.yaml) with the published GA container digest and model reference.
+* Public vLLM container [`vllm/vllm-openai:nemotron-3.5-decision-8b`](https://hub.docker.com/r/vllm/vllm-openai/tags?name=nemotron-3.5-decision-8b) (`vllm >= 0.35`, CUDA 13.2). One container image serves NVFP4 (`nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4`), FP8 at load, and BF16 (`nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16`). Both manifests are preconfigured with these public assets; pin the image by digest for production rollouts.
 
 <a name="configuration"></a>
 ## 2. What the Recipe Configures
@@ -64,9 +66,9 @@ The same vLLM container image serves all three precisions. Pick the manifest tha
 
 | Precision | Manifest | Checkpoint | Key settings | Accuracy and speed profile |
 | :--- | :--- | :--- | :--- | :--- |
-| NVFP4 (highest throughput on Blackwell) | [`vllm-deployment-nvfp4.yaml`](vllm-deployment-nvfp4.yaml) | NVFP4 checkpoint | Omit `--dtype` and `--quantization`; set `VLLM_BATCH_INVARIANT=1` on RTX PRO 6000 | Close to BF16 accuracy; highest throughput and lowest GPU weight memory on Blackwell GPUs. |
-| FP8 at load | [`vllm-deployment.yaml`](vllm-deployment.yaml) | BF16 checkpoint | `--dtype bfloat16 --quantization fp8_per_tensor` | Very close to BF16 accuracy; higher throughput and lower GPU weight memory than BF16. |
-| BF16 | [`vllm-deployment.yaml`](vllm-deployment.yaml) | BF16 checkpoint | `--dtype bfloat16` (remove `--quantization fp8_per_tensor`) | Reference accuracy baseline. |
+| NVFP4 (highest throughput on Blackwell) | [`vllm-deployment-nvfp4.yaml`](vllm-deployment-nvfp4.yaml) | [`nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4) | Omit `--dtype` and `--quantization`; set `VLLM_BATCH_INVARIANT=1` on RTX PRO 6000 | Close to BF16 accuracy; highest throughput and lowest GPU weight memory on Blackwell GPUs. |
+| FP8 at load | [`vllm-deployment.yaml`](vllm-deployment.yaml) | [`nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16) | `--dtype bfloat16 --quantization fp8_per_tensor` | Very close to BF16 accuracy; higher throughput and lower GPU weight memory than BF16. |
+| BF16 | [`vllm-deployment.yaml`](vllm-deployment.yaml) | [`nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16`](https://huggingface.co/nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16) | `--dtype bfloat16` (remove `--quantization fp8_per_tensor`) | Reference accuracy baseline. |
 
 On NVIDIA RTX PRO 6000, set `VLLM_BATCH_INVARIANT=1` when serving the NVFP4 checkpoint (already set in `vllm-deployment-nvfp4.yaml`). Without `VLLM_BATCH_INVARIANT=1`, NVFP4 answers for the same question can shift depending on other questions in the batch. With `VLLM_BATCH_INVARIANT=1`, a question returns identical probabilities whether asked alone or batched with other questions. This variable is not needed for BF16 or FP8 at load.
 
@@ -143,7 +145,7 @@ gcloud container clusters get-credentials "${CLUSTER_NAME}" --location "${CLUSTE
 <a name="setup-hf-secret"></a>
 ### 3.3. Create Hugging Face Secret (Optional)
 
-If your model URI pulls from Hugging Face, create `hf-secret` to avoid anonymous download rate limits:
+Both Hugging Face checkpoints are public and ungated, so anonymous pulls work out of the box. Optionally create `hf-secret` to avoid anonymous Hugging Face Hub download rate limits:
 
 ```bash
 export HF_TOKEN="<YOUR_HUGGINGFACE_TOKEN>"
@@ -158,7 +160,7 @@ kubectl create secret generic hf-secret \
 
 [Back to Top](#table-of-contents)
 
-1. Set `<VLLM_IMAGE>` and `<MODEL_URI>` in your chosen manifest and apply it. Use [`vllm-deployment-nvfp4.yaml`](vllm-deployment-nvfp4.yaml) for the NVFP4 checkpoint (highest throughput on Blackwell G4), or [`vllm-deployment.yaml`](vllm-deployment.yaml) for FP8 at load (or BF16 by removing `--quantization fp8_per_tensor`):
+1. Apply your chosen manifest. Both manifests reference `vllm/vllm-openai:nemotron-3.5-decision-8b` and the public Hugging Face model IDs directly. Use [`vllm-deployment-nvfp4.yaml`](vllm-deployment-nvfp4.yaml) for the NVFP4 checkpoint (highest throughput on Blackwell G4), or [`vllm-deployment.yaml`](vllm-deployment.yaml) for FP8 at load (or BF16 by removing `--quantization fp8_per_tensor`):
 
 ```bash
 cd "${RECIPE_ROOT}"
@@ -274,7 +276,7 @@ kubectl exec nemotron-bench-client -- python3 /tmp/bench_systemone.py \
 <a name="bench-aiperf"></a>
 ### 5.2. Benchmarking with NVIDIA AIPerf (Optional)
 
-You can also benchmark `/v1/systemone` with [AIPerf](https://github.com/ai-dynamo/aiperf) (`>= 0.13.0`) using its `raw` endpoint and `inputs-json` payload loader. Export a payload file with `bench_systemone.py --export-aiperf-inputs` (optionally adding `--decision-attention-layout state_sees_no_questions` to include per-request `read_kwargs`) or supply your own `{"data": [{"session_id": ..., "payloads": [...]}]}` JSON. Pass `--extra-inputs response_field:id` so AIPerf's `raw` endpoint extracts non-OpenAI `/v1/systemone` JSON responses, and point `--tokenizer` at `<MODEL_URI>` (using `hf-secret` if gated) or a local tokenizer directory. With `--endpoint-type raw`, AIPerf records request throughput, latency percentiles, and error rate, while OpenAI chat token-throughput fields remain unset for `/v1/systemone`:
+You can also benchmark `/v1/systemone` with [AIPerf](https://github.com/ai-dynamo/aiperf) (`>= 0.13.0`) using its `raw` endpoint and `inputs-json` payload loader. Export a payload file with `bench_systemone.py --export-aiperf-inputs` (optionally adding `--decision-attention-layout state_sees_no_questions` to include per-request `read_kwargs`) or supply your own `{"data": [{"session_id": ..., "payloads": [...]}]}` JSON. Pass `--extra-inputs response_field:id` so AIPerf's `raw` endpoint extracts non-OpenAI `/v1/systemone` JSON responses, and point `--tokenizer` at `nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4` (or `nvidia/NVIDIA-Nemotron-3.5-Decision-8B-BF16`, or a local tokenizer directory). With `--endpoint-type raw`, AIPerf records request throughput, latency percentiles, and error rate, while OpenAI chat token-throughput fields remain unset for `/v1/systemone`:
 
 ```bash
 kubectl exec nemotron-bench-client -- pip install -q "aiperf>=0.13.0"
@@ -296,7 +298,7 @@ kubectl exec nemotron-bench-client -- aiperf profile \
   --input-file /tmp/aiperf_inputs.json \
   --extra-inputs response_field:id \
   --model nemotron-decide \
-  --tokenizer "<MODEL_URI>" \
+  --tokenizer "nvidia/NVIDIA-Nemotron-3.5-Decision-8B-NVFP4" \
   --use-server-token-count \
   --concurrency 8 \
   --warmup-request-count 8 \
