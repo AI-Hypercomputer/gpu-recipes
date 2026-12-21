@@ -105,7 +105,6 @@ def recipe(
 
     # Log every step.
     pretrain.trainer.log_every_n_steps = 1
-    # From Nemo 1.0 GA runs https://paste.googleplex.com/5993741590200320#l=77
     if enable_ckpt_write:
         pretrain.trainer.strategy.save_ckpt_format = "torch_dist"
         pretrain.trainer.strategy.ckpt_load_on_device = True
