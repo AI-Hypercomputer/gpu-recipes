@@ -28,13 +28,13 @@ python calculate_checkpoint_metrics.py --gcs_logs_path <path_to_logs> [--log_for
 **NeMo 2 logs** (default):
 ```
 python calculate_checkpoint_metrics.py \
-    --gcs_logs_path gs://tess-benchmark-outputs/muzi-8b-dl-ckpt-20260217-175559
+    --gcs_logs_path gs://<YOUR_BUCKET>/<EXPERIMENT_NAME>
 ```
 
 **NeMo 1 logs**:
 ```
 python calculate_checkpoint_metrics.py \
-    --gcs_logs_path gs://tess-benchmark-outputs/nemo1-experiment \
+    --gcs_logs_path gs://<YOUR_BUCKET>/nemo1-experiment \
     --log_format nemo1
 ```
 
@@ -42,14 +42,14 @@ python calculate_checkpoint_metrics.py \
 
 ```
 > python calculate_checkpoint_metrics.py \
-    --gcs_logs_path gs://tess-benchmark-outputs/muzi-8b-dl-ckpt-20260217-175559
-Analyzing file: muzi-8b-dl-ckpt-20260217-175559/nemo_log_globalrank-1_localrank-1.txt, Global rank: 1, Local rank: 1
+    --gcs_logs_path gs://<YOUR_BUCKET>/<EXPERIMENT_NAME>
+Analyzing file: <EXPERIMENT_NAME>/nemo_log_globalrank-1_localrank-1.txt, Global rank: 1, Local rank: 1
 Auto-detected log format: nemo2
-Analyzing file: muzi-8b-dl-ckpt-20260217-175559/run_0/nemo_log_globalrank-2_localrank-2.txt, Global rank: 2, Local rank: 2
+Analyzing file: <EXPERIMENT_NAME>/run_0/nemo_log_globalrank-2_localrank-2.txt, Global rank: 2, Local rank: 2
 Auto-detected log format: nemo2
-Analyzing file: muzi-8b-dl-ckpt-20260217-175559/nemo_log_globalrank-0_localrank-0.txt, Global rank: 0, Local rank: 0
+Analyzing file: <EXPERIMENT_NAME>/nemo_log_globalrank-0_localrank-0.txt, Global rank: 0, Local rank: 0
 Auto-detected log format: nemo2
-Analyzing file: muzi-8b-dl-ckpt-20260217-175559/nemo_log_globalrank-3_localrank-3.txt, Global rank: 3, Local rank: 3
+Analyzing file: <EXPERIMENT_NAME>/nemo_log_globalrank-3_localrank-3.txt, Global rank: 3, Local rank: 3
 Auto-detected log format: nemo2
 min checkpoint write duration: 4.9700000286102295s
 max checkpoint write duration: 34.86500000953674s
